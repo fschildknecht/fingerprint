@@ -1,4 +1,6 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import type { Collector } from './types';
+import { createProbe } from './fonts';
 
 /** One emoji per Unicode release. Platforms without that release draw a tofu box or two glyphs, which has a different width. */
 const BY_VERSION: [string, string][] = [
@@ -17,6 +19,19 @@ const BY_VERSION: [string, string][] = [
   ['16.0', '\u{1FAE9}'], // face with bags under eyes
 ];
 
+/** Zoom changes absolute pixel sizes slightly; ratios to the missing-glyph box are stable. */
+const ratio = (m: readonly number[], ref: readonly number[]): number[] => [
+  Number((m[0] / (ref[0] || 1)).toFixed(2)),
+  Number((m[1] / (ref[1] || 1)).toFixed(2)),
+];
+
+export function emojiFingerprint(v: any): unknown {
+  if (!v || v.supported === false) return v ? { supported: false } : undefined;
+  const metrics: Record<string, number[]> = {};
+  for (const k of Object.keys(v.metrics ?? {}).sort()) metrics[k] = ratio(v.metrics[k], v.tofu);
+  return { newest: v.newestUnicode, metrics, flag: ratio(v.flag, v.tofu), keycap: ratio(v.keycap, v.tofu) };
+}
+
 /**
  * Emoji set and rasteriser. The newest emoji the platform can draw dates the OS/browser font
  * update; the glyph metrics identify the emoji font (Apple, Segoe, Noto, Twemoji...). Uses
@@ -26,19 +41,17 @@ export const emoji: Collector = {
   id: 'emoji',
   stable: true,
   bits: 4,
+  fingerprint: emojiFingerprint,
   run() {
-    const holder = document.createElement('div');
-    holder.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;pointer-events:none';
-    const span = document.createElement('span');
-    span.style.cssText = 'font-size:64px;white-space:nowrap;line-height:normal;font-family:sans-serif';
-    holder.appendChild(span);
-    document.body.appendChild(holder);
-    const size = (text: string) => {
-      span.textContent = text;
-      const r = span.getBoundingClientRect();
-      return [Number(r.width.toFixed(3)), Number(r.height.toFixed(3))] as const;
-    };
+    const probe = createProbe('font-size:64px;font-family:sans-serif;');
+    if (!probe) return { supported: false };
     try {
+      const { span } = probe;
+      const size = (text: string) => {
+        span.textContent = text;
+        const r = span.getBoundingClientRect();
+        return [Number(r.width.toFixed(3)), Number(r.height.toFixed(3))] as const;
+      };
       const tofu = size('\u{10FFFF}'); // unassigned: shows the missing-glyph box
       const metrics: Record<string, readonly number[]> = {};
       let newest: string | null = null;
@@ -50,9 +63,9 @@ export const emoji: Collector = {
         const joined = ch.includes('‍') ? m[0] < single[0] * 1.6 : m[0] !== tofu[0] || m[1] !== tofu[1];
         if (joined) newest = version;
       }
-      return { newestUnicode: newest, tofu, metrics, flag: size('\u{1F1E8}\u{1F1ED}'), keycap: size('1️⃣') };
+      return { supported: true, newestUnicode: newest, tofu, metrics, flag: size('\u{1F1E8}\u{1F1ED}'), keycap: size('1️⃣') };
     } finally {
-      holder.remove();
+      probe.dispose();
     }
   },
 };

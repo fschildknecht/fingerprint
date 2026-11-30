@@ -26,7 +26,7 @@ export interface AdvancedOptions extends LightOptions {
   timeoutMs?: number;
   /**
    * Skip the collectors that cost 0.5 s or more (WebRTC, AudioContext, DRM, ad-blocker probe).
-   * Roughly 3 s -> 1 s. The visitorId changes because fewer stable signals are mixed in.
+   * Roughly 3 s -> 1 s. The visitorId stays the same: slow collectors are never part of it.
    */
   fast?: boolean;
 }
@@ -71,6 +71,15 @@ function yieldToMain(): Promise<void> {
   });
 }
 
+/** A throwing projection must not take the whole run down; fall back to the raw value. */
+function safeProject(fn: (v: any) => unknown, value: unknown): unknown {
+  try {
+    return fn(value);
+  } catch {
+    return value;
+  }
+}
+
 export async function getAdvanced(options: AdvancedOptions = {}): Promise<AdvancedResult> {
   const start = now();
   const light = await getLight(options);
@@ -95,12 +104,19 @@ export async function getAdvanced(options: AdvancedOptions = {}): Promise<Advanc
 
   const components: Record<string, ComponentResult> = {};
   const values: Record<string, any> = {};
+  // Hashes of the reproducible projection of each component, keyed by id. Only these feed visitorId.
+  const idHashes: Record<string, string> = {};
   for (const [c, r] of runs) {
+    // Only collectors that run in every mode count, so `fast: true` keeps the same visitorId.
+    const identifying = c.stable && !c.slow;
     if (r.ok) {
       values[c.id] = r.value;
-      components[c.id] = { ok: true, value: r.value, ms: r.ms, stable: c.stable, hash: (await hashOf(r.value)).slice(0, 16) };
+      const projected = c.fingerprint ? safeProject(c.fingerprint, r.value) : r.value;
+      const hash = (await hashOf(projected ?? null)).slice(0, 16);
+      components[c.id] = { ok: true, value: r.value, ms: r.ms, stable: identifying, hash };
+      if (identifying && projected !== undefined) idHashes[c.id] = hash;
     } else {
-      components[c.id] = { ok: false, error: r.error, ms: r.ms, stable: c.stable };
+      components[c.id] = { ok: false, error: r.error, ms: r.ms, stable: identifying };
     }
   }
 
@@ -109,17 +125,12 @@ export async function getAdvanced(options: AdvancedOptions = {}): Promise<Advanc
   const analysisMs = round(now() - analysisStart, 1);
 
   // visitorId: stable components only. Anything the user may toggle between visits is excluded.
-  const stableHashes = Object.fromEntries(
-    Object.entries(components)
-      .filter(([, v]) => v.stable && v.ok)
-      .map(([k, v]) => [k, (v as { hash: string }).hash]),
-  );
-  const visitorId = (await hashOf({ light: light.visitorId, ...stableHashes })).slice(0, 32);
+  const visitorId = (await hashOf({ light: light.visitorId, ...idHashes })).slice(0, 32);
 
   // --- Confidence ---
   const cb = new ConfidenceBuilder();
   const supported = (id: string) => !!values[id] && values[id].supported !== false;
-  for (const c of selected.filter((x) => x.stable)) {
+  for (const c of selected.filter((x) => x.stable && !x.slow)) {
     cb.factor(c.id, c.bits, !!components[c.id]?.ok && supported(c.id), `~${c.bits} bits`);
   }
   cb.factor('light', 6, light.confidence.score >= 0.5, `light confidence ${light.confidence.score}`);
@@ -138,7 +149,7 @@ export async function getAdvanced(options: AdvancedOptions = {}): Promise<Advanc
   // Signals correlate (the GPU predicts the OS, the OS predicts fonts...), so a plain sum would
   // wildly overstate. Each further signal counts 30% less than the one before, strongest first.
   const estimatedEntropyBits = round(
-    COLLECTORS.filter((c) => c.stable && components[c.id]?.ok && supported(c.id))
+    COLLECTORS.filter((c) => c.stable && !c.slow && components[c.id]?.ok && supported(c.id))
       .map((c) => c.bits)
       .sort((a, b) => b - a)
       .reduce((sum, bits, i) => sum + bits * 0.7 ** i, 0),

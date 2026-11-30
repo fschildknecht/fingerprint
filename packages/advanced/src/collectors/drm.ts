@@ -33,6 +33,7 @@ async function access(system: string, initDataTypes: string[], robustness?: Robu
 async function hdcp(a: MediaKeySystemAccess): Promise<string | null> {
   try {
     const keys: any = await withTimeout(a.createMediaKeys(), 1500);
+    // No MediaKeySession is ever created here, so there is nothing to close; the MediaKeys object is dropped.
     if (typeof keys.getStatusForPolicy !== 'function') return null;
     const versions = ['1.0', '1.1', '1.2', '1.3', '1.4', '2.0', '2.1', '2.2', '2.3'];
     const status = await Promise.all(versions.map((v) => withTimeout<string>(keys.getStatusForPolicy({ minHdcpVersion: v }), 1000).catch(() => null)));
@@ -98,8 +99,9 @@ export const drm: Collector = {
   bits: 3,
   timeoutMs: 12000,
   async run() {
-    if (typeof navigator.requestMediaKeySystemAccess !== 'function') return { supported: false };
-    const firefox = /Firefox\//.test(navigator.userAgent) && !/Seamonkey/.test(navigator.userAgent);
+    // Insecure contexts and Permissions-Policy-blocked frames: the API is missing or throws.
+    if (typeof navigator === 'undefined' || typeof navigator.requestMediaKeySystemAccess !== 'function') return { supported: false };
+    const firefox = /Firefox\//.test(navigator.userAgent ?? '') && !/Seamonkey/.test(navigator.userAgent);
 
     const [wv, pr, fp, ck] = await Promise.all([
       firefox ? Promise.resolve({ available: null, skipped: 'Firefox: probing may show a DRM prompt' }) : widevine(),

@@ -1,15 +1,24 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { nav, round } from '@fingerprint/core';
+import { nav, round, withTimeout } from '@fingerprint/core';
 import type { Collector } from './types';
+import { omit } from './system';
 
 export const sensors: Collector = {
   id: 'sensors',
   stable: true,
   bits: 4,
+  // Connected gamepads come and go.
+  fingerprint: (v) => ({ ...v, peripherals: omit(v?.peripherals, ['gamepads']) }),
   run() {
     const w = window as any;
     const n = nav();
-    const has = (k: string) => k in w;
+    const has = (k: string) => {
+      try {
+        return k in w;
+      } catch {
+        return false;
+      }
+    };
     const touchEvent = (() => {
       try {
         document.createEvent('TouchEvent');
@@ -38,7 +47,13 @@ export const sensors: Collector = {
         share: typeof n.share === 'function',
         contacts: !!n.contacts,
         geolocation: !!n.geolocation,
-        gamepads: typeof n.getGamepads === 'function' ? Array.from(n.getGamepads()).filter(Boolean).length : null,
+        gamepads: (() => {
+          try {
+            return typeof n.getGamepads === 'function' ? Array.from(n.getGamepads() as ArrayLike<unknown>).filter(Boolean).length : null;
+          } catch {
+            return null; // permissions policy "gamepad" or insecure context
+          }
+        })(),
       },
     };
   },
@@ -52,7 +67,7 @@ export const battery: Collector = {
   async run() {
     const n = nav();
     if (typeof n.getBattery !== 'function') return { supported: false };
-    const b = await n.getBattery();
+    const b = await withTimeout<any>(Promise.resolve(n.getBattery()), 1200);
     return {
       supported: true,
       charging: b.charging,
@@ -82,7 +97,7 @@ export const permissions: Collector = {
     const entries = await Promise.all(
       PERMISSIONS.map(async (name) => {
         try {
-          return [name, (await p.query({ name })).state] as const;
+          return [name, (await withTimeout<any>(Promise.resolve(p.query({ name })), 1500)).state] as const;
         } catch {
           return [name, 'unsupported'] as const;
         }
@@ -107,10 +122,11 @@ export const storage: Collector = {
         return null;
       }
     };
-    const est = n.storage?.estimate ? await n.storage.estimate() : null;
-    const persisted = n.storage?.persisted ? await n.storage.persisted() : null;
+    const est = n.storage?.estimate ? await withTimeout<any>(Promise.resolve(n.storage.estimate()), 1500).catch(() => null) : null;
+    const persisted = n.storage?.persisted ? await withTimeout<any>(Promise.resolve(n.storage.persisted()), 1500).catch(() => null) : null;
 
     const idb = await new Promise<boolean>((resolve) => {
+      setTimeout(() => resolve(false), 1500); // some browsers never fire either event (e.g. blocked storage)
       try {
         const req = indexedDB.open('__fp_probe__');
         req.onsuccess = () => {

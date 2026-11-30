@@ -1,12 +1,20 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { sha256 } from '@fingerprint/core';
 import type { Collector } from './types';
 
+/** Fixed canvas size in backing pixels: never derived from devicePixelRatio, zoom or CSS. */
+const W = 300;
+const H = 80;
+
 function render(): { url: string; blank: boolean; geometry: string; text: string } | null {
+  if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
-  canvas.width = 300;
-  canvas.height = 80;
-  const ctx = canvas.getContext('2d');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
 
   // Geometry layer
   ctx.globalCompositeOperation = 'multiply';
@@ -33,14 +41,14 @@ function render(): { url: string; blank: boolean; geometry: string; text: string
   ctx.fillStyle = '#f60';
   ctx.fillRect(125, 1, 62, 20);
   ctx.fillStyle = '#069';
-  ctx.font = '14px "Times New Roman", serif';
+  ctx.font = '14px serif'; // generic families only: webfonts that are still loading cannot change the result
   ctx.fillText('Cwm fjordbank glyphs vext quiz, \u{1F603}\u{1F9EC}', 2, 15);
   ctx.fillStyle = 'rgba(102, 204, 0, 0.7)';
-  ctx.font = '18pt Arial, sans-serif';
+  ctx.font = '24px sans-serif';
   ctx.fillText('Cwm fjordbank glyphs vext quiz, \u{1F603}', 4, 45);
   const url = canvas.toDataURL();
 
-  const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const px = ctx.getImageData(0, 0, W, H).data;
   let blank = true;
   for (let i = 0; i < px.length; i += 4) {
     if (px[i + 3] !== 0) {
@@ -51,23 +59,52 @@ function render(): { url: string; blank: boolean; geometry: string; text: string
   return { url, blank, geometry, text: url };
 }
 
+/** Keep only what is reproducible. Noisy renders (two identical draws differ) contribute a marker, never a hash. */
+export function canvasFingerprint(v: any): unknown {
+  if (!v || v.supported === false) return v ? { supported: false } : undefined;
+  if (v.randomized) return { supported: true, randomized: true };
+  return { supported: true, hash: v.hash, geometryHash: v.geometryHash, blank: v.blank };
+}
+
+let inflight: Promise<unknown> | null = null;
+
+async function collect(): Promise<unknown> {
+  let a: ReturnType<typeof render>;
+  try {
+    a = render();
+  } catch {
+    return { supported: false };
+  }
+  if (!a) return { supported: false };
+  let b: ReturnType<typeof render> = null;
+  try {
+    b = render();
+  } catch {
+    /* second draw is only used for noise detection */
+  }
+  // Rendering the same scene twice must give identical bytes. If not, the browser injects noise
+  // (Firefox RFP, anti-detect browsers, extensions). Per-session farbling (Brave) is identical
+  // within a session and cannot be told apart here.
+  const randomized = !!b && a.url !== b.url;
+  return {
+    supported: true,
+    hash: await sha256(a.url),
+    geometryHash: await sha256(a.geometry),
+    blank: a.blank,
+    randomized,
+  };
+}
+
 export const canvas: Collector = {
   id: 'canvas',
   stable: true,
   bits: 9,
-  async run() {
-    const a = render();
-    if (!a) return { supported: false };
-    const b = render();
-    // Rendering the same scene twice must give identical bytes. If not, the browser injects noise
-    // (Brave "farbling", Firefox RFP, anti-detect browsers, extensions).
-    const randomized = !!b && a.url !== b.url;
-    return {
-      supported: true,
-      hash: await sha256(a.url),
-      geometryHash: await sha256(a.geometry),
-      blank: a.blank,
-      randomized,
-    };
+  fingerprint: canvasFingerprint,
+  run() {
+    // Concurrent calls share one run.
+    inflight ??= collect().finally(() => {
+      inflight = null;
+    });
+    return inflight;
   },
 };

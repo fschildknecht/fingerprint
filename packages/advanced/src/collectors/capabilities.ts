@@ -18,6 +18,7 @@ const VIDEO: VideoProbe[] = [
   { id: 'av1-hdr', contentType: 'video/mp4; codecs="av01.0.09M.10"', hdr: 'pq' },
   { id: 'hevc-hlg', contentType: 'video/mp4; codecs="hev1.2.4.L120.B0"', hdr: 'hlg' },
 ];
+const HDR_IDS = new Set(VIDEO.filter((p) => p.hdr).map((p) => p.id));
 
 /** `h` = hardware decoder (power efficient), `s` = smooth, `-` = unsupported. */
 async function decoding(p: VideoProbe): Promise<string | null> {
@@ -81,6 +82,18 @@ export const mediaCapabilities: Collector = {
   stable: true,
   bits: 5,
   timeoutMs: 5000,
+  // `smooth` and `powerEfficient` come from Chromium's playback history and drift with use; only supported /
+  // hardware-decoded is kept ('hs', 'h' -> 'h'). A probe that timed out (null) is dropped, not hashed as unsupported.
+  fingerprint: (v) => {
+    if (!v?.supported) return undefined;
+    const norm = (s: unknown) => (s === null || s === undefined ? undefined : s === '-' ? '-' : String(s).includes('h') ? 'h' : 'y');
+    return {
+      // HDR probes follow the OS HDR switch and the monitor the window is on: reported, not hashed.
+      decode: Object.fromEntries(Object.entries(v.decode ?? {}).filter(([k]) => !HDR_IDS.has(k)).map(([k, s]) => [k, norm(s)])),
+      webCodecs: v.webCodecs,
+      hardwareDecode: v.hardwareDecode,
+    };
+  },
   async run() {
     if (!nav().mediaCapabilities?.decodingInfo) return { supported: false };
     const [results, codecs] = await Promise.all([Promise.all(VIDEO.map(decoding)), webCodecs()]);

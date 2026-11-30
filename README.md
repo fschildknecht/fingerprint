@@ -77,14 +77,19 @@ The ad-blocker network probe requests `static.doubleclick.net/instream/ad_status
 await getAdvanced({ fast: true });   // skips WebRTC, AudioContext, DRM and the ad-blocker probe
 ```
 
-Measured in headless Chrome 155 on a laptop: the first call takes 4-5 s, repeat calls ~0.8 s, `fast: true` ~1.5-2 s cold and ~0.5 s warm. The cold cost is almost entirely Chrome initialising subsystems on first use, and it happens **synchronously on the main thread**: the first `new RTCPeerConnection()` blocks for ~1.2 s, the first `new AudioContext()` ~0.5 s. That cannot be avoided from JavaScript, only skipped (`fast`, or `exclude: ['webrtc']`). `fast` changes the `visitorId` because fewer signals are mixed in.
+Measured in headless Chrome 155 on a laptop: the first call takes 4-5 s, repeat calls ~0.8 s, `fast: true` ~1.5-2 s cold and ~0.5 s warm. The cold cost is almost entirely Chrome initialising subsystems on first use, and it happens **synchronously on the main thread**: the first `new RTCPeerConnection()` blocks for ~1.2 s, the first `new AudioContext()` ~0.5 s. That cannot be avoided from JavaScript, only skipped (`fast`, or `exclude: ['webrtc']`). `fast` does not change the `visitorId`.
 
 What the library does to stay predictable:
 
 - **Scheduling**: collectors yield to the browser between each other so the page can paint; long I/O-bound ones (DRM, WebRTC, network) start first and overlap with CPU-bound ones; timing-sensitive ones (`privateMode`, `refreshRate`) run last, alone, so sibling load cannot skew them.
 - **Timeouts ignore main-thread stalls**: a sibling freezing the page for 2 s does not use up another collector's budget. The credit is capped at the original budget, and hidden tabs (whose timers the browser throttles) get none.
 - **Wall-clock, not loop counts**: polling loops are bounded by time, because background tabs throttle `setTimeout` to ~1 Hz.
-- **Stable signals only in the `visitorId`**: late-arriving network voices, refresh rate and other things that change between loads are reported but not hashed. `npm run test:browser` loads the page repeatedly and fails if the `visitorId` changes.
+- **Stable signals only in the `visitorId`**: each collector can declare a `fingerprint` projection, and only that reproducible part is hashed while the full value is still reported. Excluded from the ID: anything that follows browser zoom or window size (DPR, CSS screen size, `resolution` queries), OS dark mode, HDR state, network/permission state, timer jitter, the keyboard layout (switches with the input language), and noise (canvas, WebGL and audio are rendered twice; a noisy result hashes as a fixed marker).
+- **Zoom-invariant screen identity**: Light hashes the physical resolution (CSS size x DPR, snapped to known panel sizes), so Ctrl +/- does not change either ID.
+- **`fast: true` keeps the same ID**: slow collectors (DRM, AudioContext, WebRTC, ad-blocker probe) are reported but never hashed.
+- **Resource hygiene**: WebGL contexts are released, audio contexts closed, probe DOM nodes removed, and every wait is wall-clock bounded, so repeated calls behave like the first.
+
+`npm run test:browser` checks that the `visitorId` is identical across reloads, a new tab, an incognito context, 125 % zoom, a smaller window and `fast: true`.
 
 ## The confidence score
 

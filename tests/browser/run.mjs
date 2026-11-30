@@ -75,9 +75,12 @@ function client(wsUrl) {
   };
 }
 
-async function evalPage(wsUrl, expression, pre = '') {
+async function evalPage(wsUrl, expression, pre = '', metrics = null) {
   const c = client(wsUrl);
   await c.send('Page.enable');
+  // Emulated screen/DPR/viewport: approximates browser zoom (DPR up, CSS screen down) and window resizes.
+  if (metrics) await c.send('Emulation.setDeviceMetricsOverride', { mobile: false, ...metrics });
+  else await c.send('Emulation.clearDeviceMetricsOverride');
   await c.send('Page.navigate', { url });
   await sleep(1500);
   const r = await c.send('Runtime.evaluate', {
@@ -92,7 +95,7 @@ async function evalPage(wsUrl, expression, pre = '') {
 }
 
 const FULL = (opts = {}) =>
-  `FingerprintAdvanced.getAdvanced(${JSON.stringify(opts)}).then(r=>({ms:r.durationMs,pm:r.analysis.privateMode,manip:r.analysis.manipulation.score,failed:Object.entries(r.components).filter(([,v])=>!v.ok).map(([k,v])=>k+': '+v.error),id:r.visitorId,hashes:Object.fromEntries(Object.entries(r.components).filter(([,v])=>v.stable&&v.ok).map(([k,v])=>[k,v.hash])),conf:r.confidence.score,ids:Object.keys(r.components),slow:Object.entries(r.components).map(([k,v])=>k+'='+Math.round(v.ms)).sort((a,b)=>b.split('=')[1]-a.split('=')[1]).slice(0,4).join(' ')}))`;
+  `FingerprintAdvanced.getAdvanced(${JSON.stringify(opts)}).then(r=>({ms:r.durationMs,pm:r.analysis.privateMode,manip:r.analysis.manipulation.score,failed:Object.entries(r.components).filter(([,v])=>!v.ok).map(([k,v])=>k+': '+v.error),id:r.visitorId,hashes:{light:r.light.visitorId,...Object.fromEntries(Object.entries(r.components).filter(([,v])=>v.stable&&v.ok).map(([k,v])=>[k,v.hash]))},conf:r.confidence.score,ids:Object.keys(r.components),slow:Object.entries(r.components).map(([k,v])=>k+'='+Math.round(v.ms)).sort((a,b)=>b.split('=')[1]-a.split('=')[1]).slice(0,4).join(' ')}))`;
 
 const ADV = (opts) =>
   `FingerprintAdvanced.getAdvanced(${JSON.stringify(opts)}).then(r=>({pm:r.analysis.privateMode,manip:r.analysis.manipulation,bot:r.analysis.bot}))`;
@@ -107,7 +110,7 @@ for (const exe of browsers) {
   console.log(`\n${exe}`);
   const port = 9300 + Math.floor(Math.random() * 500);
   const profile = join(tmpdir(), 'fp-test-' + port);
-  const proc = spawn(exe, [`--remote-debugging-port=${port}`, '--headless=new', '--no-first-run', '--lang=en-US', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
+  const proc = spawn(exe, [`--remote-debugging-port=${port}`, '--headless=new', '--no-first-run', '--lang=en-US', '--accept-lang=en-US,en', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
   try {
     let version;
     for (let i = 0; i < 60 && !version; i++) {
@@ -146,9 +149,28 @@ for (const exe of browsers) {
     check('full run: normal stays non-private', fullN.every((r) => r.pm.isPrivate === false), JSON.stringify(fullN.map((r) => r.pm)));
     check('full run: incognito stays private', fullO.every((r) => r.pm.isPrivate === true), JSON.stringify(fullO.map((r) => r.pm)));
     check('full run: visitorId is reproducible', fullN[0].id === fullN[1].id, 'differs in: ' + Object.keys(fullN[0].hashes).filter((k) => fullN[0].hashes[k] !== fullN[1].hashes[k]).join(', '));
+    check('incognito: visitorId is reproducible', fullO[0].id === fullO[1].id, 'differs in: ' + Object.keys(fullO[0].hashes).filter((k) => fullO[0].hashes[k] !== fullO[1].hashes[k]).join(', '));
     check('full run: finishes within 8 s', fullN.every((r) => r.ms < 8000), JSON.stringify(fullN.map((r) => [r.ms, r.slow])));
 
+    const diff = (a, b) => 'differs in: ' + [...new Set([...Object.keys(a.hashes), ...Object.keys(b.hashes)])].filter((k) => a.hashes[k] !== b.hashes[k]).join(', ');
+
+    // A fresh tab in the same profile is the same visitor.
+    const tab2 = (await browser.send('Target.createTarget', { url: 'about:blank' })).result.targetId;
+    await sleep(500);
+    const fresh = await evalPage((await list()).find((t) => t.id === tab2).webSocketDebuggerUrl, FULL());
+    check('new tab: same visitorId', fresh.id === fullN[0].id, diff(fullN[0], fresh));
+
+    // Zoom and window size must not change the ID. 1920x1080 panel at 100 %, then at 125 % zoom
+    // (DPR 1.25, CSS screen 1536x864), then a smaller window at 100 %.
+    const BASE = { width: 1280, height: 720, deviceScaleFactor: 1, screenWidth: 1920, screenHeight: 1080 };
+    const z100 = await evalPage(normal.webSocketDebuggerUrl, FULL({ exclude: ['webrtc', 'drm', 'adBlocker'] }), '', BASE);
+    const z125 = await evalPage(normal.webSocketDebuggerUrl, FULL({ exclude: ['webrtc', 'drm', 'adBlocker'] }), '', { ...BASE, width: 1024, height: 576, deviceScaleFactor: 1.25, screenWidth: 1536, screenHeight: 864 });
+    const small = await evalPage(normal.webSocketDebuggerUrl, FULL({ exclude: ['webrtc', 'drm', 'adBlocker'] }), '', { ...BASE, width: 800, height: 600 });
+    check('zoom 125 %: same visitorId', z125.id === z100.id, diff(z100, z125));
+    check('window resize: same visitorId', small.id === z100.id, diff(z100, small));
+
     const fast = await evalPage(normal.webSocketDebuggerUrl, FULL({ fast: true }));
+    check('fast mode: same visitorId as full run', fast.id === fullN[0].id, diff(fullN[0], fast));
     check('fast mode skips the slow collectors', !['webrtc', 'audioContext', 'drm', 'adBlocker'].some((id) => fast.ids.includes(id)), fast.ids.join());
     check('fast mode is clearly faster', fast.ms < fullN[0].ms * 0.6, `${fast.ms} vs ${fullN[0].ms}`);
     check('fast mode keeps privacy verdict', fast.pm.isPrivate === false, JSON.stringify(fast.pm));

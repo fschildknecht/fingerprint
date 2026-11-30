@@ -52,8 +52,9 @@ async function cosmeticProbe(): Promise<{ blocked: boolean; hidden: number; tota
   ins.setAttribute('data-ad-client', 'ca-pub-0000000000000000');
   add(ins);
 
-  document.body.appendChild(box);
+  if (!document.body) return { blocked: false, hidden: 0, total: baits.length };
   try {
+    document.body.appendChild(box);
     let hidden = 0;
     // Bound by the clock, not by a loop count: a background tab throttles setTimeout to ~1 Hz.
     const deadline = performance.now() + 500;
@@ -74,7 +75,7 @@ async function cosmeticProbe(): Promise<{ blocked: boolean; hidden: number; tota
  * Note: this contacts doubleclick.net when no blocker is present.
  */
 async function networkProbe(): Promise<boolean | null> {
-  if (nav().onLine === false) return null;
+  if (nav().onLine === false || typeof fetch !== 'function' || typeof AbortController === 'undefined') return null;
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 3000);
   try {
@@ -87,10 +88,15 @@ async function networkProbe(): Promise<boolean | null> {
     return false;
   } catch (e: any) {
     if (e?.name === 'AbortError') return null; // timeout: no verdict
+    // Own budget: the first request may have used most of the shared one.
+    const ctl2 = new AbortController();
+    const timer2 = setTimeout(() => ctl2.abort(), 1500);
     try {
-      await fetch(location.href, { method: 'HEAD', cache: 'no-store', signal: ctl.signal });
+      await fetch(location.href, { method: 'HEAD', cache: 'no-store', signal: ctl2.signal });
     } catch {
       return null; // control request failed too: offline or CSP, not a blocker
+    } finally {
+      clearTimeout(timer2);
     }
     return true;
   } finally {
@@ -105,7 +111,10 @@ export const adBlocker: Collector = {
   bits: 2,
   timeoutMs: 5000,
   async run() {
-    const [cosmetic, network] = await Promise.all([cosmeticProbe(), networkProbe()]);
+    const [cosmetic, network] = await Promise.all([
+      cosmeticProbe().catch(() => ({ blocked: false, hidden: 0, total: 0 })),
+      networkProbe().catch(() => null),
+    ]);
     const detected = cosmetic.blocked || network === true;
     let confidence: number;
     if (cosmetic.blocked && network === true) confidence = 0.97;

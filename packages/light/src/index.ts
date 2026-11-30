@@ -13,6 +13,7 @@ import {
   primaryBrand,
   readClientHints,
   round,
+  screenKey,
 } from '@fingerprint/core';
 import type { ClientHints, ConfidenceResult, DeviceType, ParsedUserAgent, ScreenInfo } from '@fingerprint/core';
 
@@ -153,8 +154,8 @@ export async function getLight(options: LightOptions = {}): Promise<LightResult>
       os: osName,
       browser: browserName,
       type: device.type,
-      // orientation-independent so rotating the phone does not change the ID
-      screen: [shortSide, longSide, screen.devicePixelRatio, screen.colorDepth],
+      // orientation- and zoom-independent, so rotating the phone or pressing Ctrl+ does not change the ID
+      screen: screenKey(screen.width, screen.height, screen.devicePixelRatio, screen.colorDepth, device.type),
       tz,
       lang: languages[0] ?? null,
       cores: n.hardwareConcurrency ?? null,

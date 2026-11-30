@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { Collector } from './types';
+import { attempt } from './system';
 
 const VIDEO = [
   'video/mp4; codecs="avc1.42E01E"',
@@ -39,12 +40,12 @@ export const codecs: Collector = {
     const MR = (window as any).MediaRecorder;
     return {
       canPlayType: {
-        ...Object.fromEntries(VIDEO.map((t) => [t, v.canPlayType(t)])),
-        ...Object.fromEntries(AUDIO.map((t) => [t, a.canPlayType(t)])),
+        ...Object.fromEntries(VIDEO.map((t) => [t, attempt(() => v.canPlayType(t), '')])),
+        ...Object.fromEntries(AUDIO.map((t) => [t, attempt(() => a.canPlayType(t), '')])),
       },
-      mediaSource: MS ? [...VIDEO, ...AUDIO].filter((t) => MS.isTypeSupported?.(t)) : null,
+      mediaSource: MS ? [...VIDEO, ...AUDIO].filter((t) => attempt(() => !!MS.isTypeSupported?.(t), false)) : null,
       // Skip HEVC: the first MediaRecorder HEVC query boots an encoder and blocks the main thread for ~1.4 s.
-      mediaRecorder: MR ? [...VIDEO, ...AUDIO].filter((t) => !/hev1|hvc1/.test(t) && MR.isTypeSupported?.(t)) : null,
+      mediaRecorder: MR ? [...VIDEO, ...AUDIO].filter((t) => !/hev1|hvc1/.test(t) && attempt(() => !!MR.isTypeSupported?.(t), false)) : null,
     };
   },
 };
@@ -75,33 +76,62 @@ export const speechVoices: Collector = {
   stable: true,
   bits: 5,
   timeoutMs: 2500,
+  // Voices load asynchronously, so an empty list means "not loaded yet" and contributes nothing. The `default`
+  // flag follows the page language and is dropped; names and languages are sorted and de-duplicated.
+  fingerprint: (v) => {
+    if (!v?.supported || !Array.isArray(v.voices) || v.voices.length === 0) return undefined;
+    return [...new Set<string>(v.voices.map((x: any) => `${x.name}|${x.lang}`))].sort();
+  },
   async run() {
     const s = (window as any).speechSynthesis;
     if (!s) return { supported: false };
+    const read = (): SpeechSynthesisVoice[] => {
+      try {
+        return Array.from(s.getVoices() ?? []);
+      } catch {
+        return [];
+      }
+    };
     // Voices arrive in batches (Chrome adds its network voices a moment after the local ones), so
     // wait until the list has stopped changing before reading it.
     const settled = await new Promise<SpeechSynthesisVoice[]>((resolve) => {
       let timer: ReturnType<typeof setTimeout>;
+      let ended = false;
       const done = () => {
-        s.removeEventListener?.('voiceschanged', onChange);
-        resolve(s.getVoices());
+        if (ended) return;
+        ended = true;
+        clearTimeout(timer);
+        clearTimeout(cap);
+        try {
+          s.removeEventListener?.('voiceschanged', onChange);
+        } catch {
+          /* ignore */
+        }
+        resolve(read());
       };
       const onChange = () => {
         clearTimeout(timer);
         timer = setTimeout(done, 250);
       };
-      s.addEventListener?.('voiceschanged', onChange);
-      timer = setTimeout(done, s.getVoices().length ? 250 : 1000);
+      // Hard cap, so a stream of voiceschanged events cannot postpone the read past the collector timeout.
+      const cap = setTimeout(done, 1800);
+      try {
+        s.addEventListener?.('voiceschanged', onChange);
+      } catch {
+        /* ignore */
+      }
+      timer = setTimeout(done, read().length ? 250 : 1000);
     });
     // Only on-device voices go into the signal; network voices depend on connectivity and account.
     const local = settled.filter((v) => v.localService !== false);
     return {
       supported: true,
       count: local.length,
+      // Sort before truncating so which 150 voices are kept does not depend on enumeration order.
       voices: local
-        .slice(0, 150)
-        .map((v) => ({ name: v.name, lang: v.lang, default: v.default }))
-        .sort((a, b) => a.name.localeCompare(b.name) || a.lang.localeCompare(b.lang)),
+        .map((v) => ({ name: String(v.name), lang: String(v.lang), default: v.default }))
+        .sort((a, b) => a.name.localeCompare(b.name) || a.lang.localeCompare(b.lang))
+        .slice(0, 150),
     };
   },
 };

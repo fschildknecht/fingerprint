@@ -56,8 +56,14 @@ export const webrtc: Collector = {
     const RTC = (window as any).RTCPeerConnection || (window as any).webkitRTCPeerConnection;
     if (!RTC) return { supported: false };
 
-    const pc = new RTC({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    let pc: any;
+    try {
+      pc = new RTC({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    } catch {
+      return { supported: false }; // blocked by policy or an exotic WebView
+    }
     const candidates: Candidate[] = [];
+    let gatherTimer: ReturnType<typeof setTimeout> | undefined;
     const done = new Promise<void>((resolve) => {
       const finish = () => resolve();
       pc.onicecandidate = (e: any) => {
@@ -69,7 +75,7 @@ export const webrtc: Collector = {
         }
       };
       pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && finish();
-      setTimeout(finish, 3000);
+      gatherTimer = setTimeout(finish, 3000);
     });
 
     try {
@@ -77,7 +83,14 @@ export const webrtc: Collector = {
       await pc.setLocalDescription(await pc.createOffer());
       await done;
     } finally {
-      pc.close();
+      clearTimeout(gatherTimer);
+      try {
+        pc.onicecandidate = null;
+        pc.onicegatheringstatechange = null;
+        pc.close();
+      } catch {
+        /* already closed */
+      }
     }
 
     const uniq = (kind: Candidate['kind']) => [...new Set(candidates.filter((c) => c.kind === kind).map((c) => c.address))];

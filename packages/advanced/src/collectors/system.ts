@@ -2,15 +2,36 @@
 import { mq, nav, round } from '@fingerprint/core';
 import type { Collector } from './types';
 
+export const attempt = <T>(f: () => T, fallback: T): T => {
+  try {
+    return f();
+  } catch {
+    return fallback;
+  }
+};
+
+/** Copy of `value` without the listed top-level keys. */
+export const omit = (value: any, keys: string[]): any => {
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(value)) if (!keys.includes(k)) out[k] = value[k];
+  return out;
+};
+
 export const navigatorInfo: Collector = {
   id: 'navigator',
   stable: true,
   bits: 6,
+  // jsHeapSizeLimit is bucketed/noised by Chromium; windowKeys grows with page globals, named elements and extensions.
+  fingerprint: (v) => {
+    const o = omit(v, ['jsHeapSizeLimit', 'windowKeys']);
+    return { ...o, plugins: [...(v?.plugins ?? [])].sort(), mimeTypes: [...(v?.mimeTypes ?? [])].sort() };
+  },
   run() {
     const n = nav();
-    const plugins = Array.from(n.plugins ?? []).map((p: any) => p.name);
-    const mimeTypes = Array.from(n.mimeTypes ?? []).map((m: any) => m.type);
-    const perfMem = (performance as any).memory;
+    const plugins = attempt(() => Array.from(n.plugins ?? []).map((p: any) => p.name), []);
+    const mimeTypes = attempt(() => Array.from(n.mimeTypes ?? []).map((m: any) => m.type), []);
+    const perfMem = attempt(() => (performance as any).memory, undefined);
     return {
       userAgent: n.userAgent,
       appVersion: n.appVersion,
@@ -29,17 +50,17 @@ export const navigatorInfo: Collector = {
       deviceMemory: n.deviceMemory ?? null,
       maxTouchPoints: n.maxTouchPoints ?? null,
       cookieEnabled: n.cookieEnabled,
-      doNotTrack: n.doNotTrack ?? (window as any).doNotTrack ?? null,
+      doNotTrack: n.doNotTrack ?? attempt(() => (window as any).doNotTrack, null) ?? null,
       globalPrivacyControl: n.globalPrivacyControl ?? null,
       pdfViewerEnabled: n.pdfViewerEnabled ?? null,
       webdriver: n.webdriver ?? null,
-      javaEnabled: typeof n.javaEnabled === 'function' ? n.javaEnabled() : null,
+      javaEnabled: typeof n.javaEnabled === 'function' ? attempt(() => n.javaEnabled(), null) : null,
       plugins,
       mimeTypes,
       jsHeapSizeLimit: perfMem?.jsHeapSizeLimit ?? null,
       isBrave: !!n.brave,
-      navigatorKeys: Object.getOwnPropertyNames(Object.getPrototypeOf(n)).length,
-      windowKeys: Object.getOwnPropertyNames(window).length,
+      navigatorKeys: attempt(() => Object.getOwnPropertyNames(Object.getPrototypeOf(n)).length, null),
+      windowKeys: attempt(() => Object.getOwnPropertyNames(window).length, null),
     };
   },
 };
@@ -48,8 +69,10 @@ export const timezone: Collector = {
   id: 'timezone',
   stable: true,
   bits: 5,
+  // The current offset flips with DST between two visits; historicOffsets already cover fixed dates.
+  fingerprint: (v) => omit(v, ['offsetNow']),
   run() {
-    const dtf = Intl.DateTimeFormat().resolvedOptions();
+    const dtf = attempt(() => Intl.DateTimeFormat().resolvedOptions(), {} as Intl.ResolvedDateTimeFormatOptions);
     // Historic offsets identify the tz database variant, not just the zone name.
     const offsets = [1970, 1980, 1990, 2000, 2010, 2020, 2024].flatMap((y) => [
       new Date(y, 0, 1).getTimezoneOffset(),
@@ -82,14 +105,14 @@ export const intl: Collector = {
       }
     };
     return {
-      dateTime: Intl.DateTimeFormat().resolvedOptions(),
-      number: Intl.NumberFormat().resolvedOptions(),
-      collator: Intl.Collator().resolvedOptions(),
+      dateTime: safe(() => Intl.DateTimeFormat().resolvedOptions()),
+      number: safe(() => Intl.NumberFormat().resolvedOptions()),
+      collator: safe(() => Intl.Collator().resolvedOptions()),
       plural: safe(() => new Intl.PluralRules().resolvedOptions().locale),
-      formatNumber: sample.toLocaleString(),
+      formatNumber: safe(() => sample.toLocaleString()),
       formatCurrency: safe(() => new Intl.NumberFormat(undefined, { style: 'currency', currency: 'EUR' }).format(sample)),
-      formatDate: d.toLocaleDateString(undefined, { dateStyle: 'full' }),
-      formatTime: d.toLocaleTimeString(undefined, { timeStyle: 'long' }),
+      formatDate: safe(() => d.toLocaleDateString(undefined, { dateStyle: 'full' })),
+      formatTime: safe(() => d.toLocaleTimeString(undefined, { timeStyle: 'long' })),
       relativeTime: safe(() => new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-1, 'day')),
       list: safe(() => new Intl.ListFormat().format(['a', 'b', 'c'])),
       displayName: safe(() => new I.DisplayNames(undefined, { type: 'region' }).of('CH')),
@@ -168,10 +191,14 @@ function probeResolution(): number | null {
   if (mq('(min-resolution: 0.01dppx)') === null) return null;
   let lo = 0.1;
   let hi = 8;
-  for (let i = 0; i < 24; i++) {
-    const mid = (lo + hi) / 2;
-    if (matchMedia(`(min-resolution: ${mid}dppx)`).matches) lo = mid;
-    else hi = mid;
+  try {
+    for (let i = 0; i < 24; i++) {
+      const mid = (lo + hi) / 2;
+      if (matchMedia(`(min-resolution: ${mid}dppx)`).matches) lo = mid;
+      else hi = mid;
+    }
+  } catch {
+    return null;
   }
   return round((lo + hi) / 2, 4);
 }
@@ -180,6 +207,12 @@ export const css: Collector = {
   id: 'css',
   stable: true,
   bits: 6,
+  // Excluded: color scheme (OS auto dark mode), orientation (window aspect), display-mode (tab vs PWA window),
+  // dynamic-range (follows the monitor the window is on) and resolution (browser zoom).
+  fingerprint: (v) => ({
+    ...omit(v, ['resolutionDppx']),
+    mediaFeatures: omit(v?.mediaFeatures, ['prefers-color-scheme', 'orientation', 'display-mode', 'dynamic-range', 'video-dynamic-range']),
+  }),
   run() {
     const features: Record<string, string[]> = {};
     for (const [feature, values] of MEDIA_FEATURES) {
@@ -187,11 +220,12 @@ export const css: Collector = {
     }
 
     const el = document.createElement('div');
-    el.style.cssText = 'position:absolute;left:-9999px;visibility:hidden';
-    document.body.appendChild(el);
+    // color-scheme is pinned so a page (or browser) in dark mode does not change the system colors.
+    el.style.cssText = 'position:absolute;left:-9999px;visibility:hidden;color-scheme:light';
     const colors: Record<string, string> = {};
     const sysFonts: Record<string, string> = {};
     try {
+      (document.body ?? document.documentElement).appendChild(el);
       for (const c of SYSTEM_COLORS) {
         el.style.color = '';
         el.style.color = c;
@@ -239,7 +273,7 @@ export const features: Collector = {
   bits: 5,
   run() {
     const w = window as any;
-    const apis = APIS.filter((a) => a in w || (typeof navigator !== 'undefined' && a.toLowerCase() in navigator));
+    const apis = APIS.filter((a) => attempt(() => a in w || (typeof navigator !== 'undefined' && a.toLowerCase() in navigator), false));
     const cssSupport = CSS_FEATURES.filter((f) => {
       try {
         if (f.startsWith('selector(')) return CSS.supports(f);
@@ -249,7 +283,7 @@ export const features: Collector = {
         return false;
       }
     });
-    const navKeys = Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort();
+    const navKeys = attempt(() => Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort(), [] as string[]);
     return { apis, css: cssSupport, navigatorProperties: navKeys };
   },
 };
@@ -258,6 +292,8 @@ export const engine: Collector = {
   id: 'engine',
   stable: true,
   bits: 2,
+  // Timer resolution is measured under load and jitters between buckets (0.1 vs 0.2 ms); it is reported, not hashed.
+  fingerprint: (v) => omit(v, ['timePrecisionMs']),
   run() {
     let errorMessage = '';
     try {
@@ -276,9 +312,9 @@ export const engine: Collector = {
       errorMessage,
       // "at fn (url:1:1)" is V8, "fn@url:1:1" is SpiderMonkey/JavaScriptCore.
       stackStyle: stack.trim().startsWith('at ') ? 'v8' : stack.includes('@') ? 'gecko-or-jsc' : 'unknown',
-      evalLength: eval.toString().length,
-      nativeToString: Function.prototype.toString.call(Function.prototype.toString).length,
-      timePrecisionMs: timePrecision(),
+      evalLength: attempt(() => eval.toString().length, null),
+      nativeToString: attempt(() => Function.prototype.toString.call(Function.prototype.toString).length, null),
+      timePrecisionMs: attempt(timePrecision, null),
     };
   },
 };

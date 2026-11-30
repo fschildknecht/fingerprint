@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { nav, withTimeout } from '@fingerprint/core';
+import { mq, nav, withTimeout } from '@fingerprint/core';
 import type { Collector } from './types';
+import { attempt } from './system';
 
 /** Keys whose character differs between layouts, so a handful identifies QWERTY/QWERTZ/AZERTY/Dvorak/... */
 const KEYS = ['KeyQ', 'KeyW', 'KeyY', 'KeyZ', 'KeyA', 'KeyM', 'Semicolon', 'Comma', 'Period', 'Slash', 'Minus', 'Equal', 'BracketLeft', 'Backquote', 'IntlBackslash', 'IntlYen'];
@@ -11,13 +12,23 @@ const KEYS = ['KeyQ', 'KeyW', 'KeyY', 'KeyZ', 'KeyA', 'KeyM', 'Semicolon', 'Comm
  */
 export const keyboard: Collector = {
   id: 'keyboard',
-  stable: true,
+  // Follows the active OS input language, which multilingual users switch all the time (de-CH/fr-CH,
+  // en/ru...). Reported, but not part of visitorId.
+  stable: false,
   bits: 3,
   timeoutMs: 1500,
+  // getLayoutMap rejects in cross-origin frames or without the keyboard-map policy, and can be empty before the
+  // layout is known. Those runs contribute nothing rather than a value that differs from a successful load.
+  fingerprint: (v) => (v?.supported && v.size > 0 ? { family: v.family, layout: v.layout } : undefined),
   async run() {
     const kb = nav().keyboard;
     if (!kb?.getLayoutMap) return { supported: false };
-    const map: Map<string, string> = await kb.getLayoutMap();
+    let map: Map<string, string>;
+    try {
+      map = await withTimeout<Map<string, string>>(Promise.resolve(kb.getLayoutMap()), 1200);
+    } catch {
+      return { supported: false, blocked: true };
+    }
     const layout = KEYS.map((k) => `${k}=${map.get(k) ?? ''}`).join(',');
     const q = map.get('KeyQ'), w = map.get('KeyW'), y = map.get('KeyY'), z = map.get('KeyZ'), a = map.get('KeyA');
     let family: string | null = null;
@@ -38,6 +49,9 @@ export const availability: Collector = {
   stable: true,
   bits: 3,
   timeoutMs: 2500,
+  // Bluetooth/XR depend on a radio toggle or a running headset runtime, multiScreen on attached monitors,
+  // and all of them time out to null. Only the pointer capabilities are kept.
+  fingerprint: (v) => ({ pointer: v?.pointer }),
   async run() {
     const n = nav();
     const ask = async <T>(f: () => Promise<T> | undefined): Promise<T | null> => {
@@ -56,8 +70,8 @@ export const availability: Collector = {
     return {
       bluetoothAdapter: bluetooth,
       xr: { vr, ar },
-      multiScreen: (window.screen as any).isExtended ?? null,
-      pointer: { fine: matchMedia('(any-pointer: fine)').matches, coarse: matchMedia('(any-pointer: coarse)').matches },
+      multiScreen: attempt(() => (window.screen as any).isExtended ?? null, null),
+      pointer: { fine: mq('(any-pointer: fine)'), coarse: mq('(any-pointer: coarse)') },
     };
   },
 };

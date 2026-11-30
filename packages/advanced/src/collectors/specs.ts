@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { mq, nav, withTimeout } from '@fingerprint/core';
 import type { Collector } from './types';
+import { attempt, omit } from './system';
 
 const PDF_VIEWERS = new Set([
   'PDF Viewer',
@@ -15,13 +16,25 @@ export const plugins: Collector = {
   id: 'plugins',
   stable: true,
   bits: 2,
+  // Plugin enumeration order is not guaranteed; sort names and MIME types.
+  fingerprint: (v) => ({
+    ...v,
+    plugins: [...(v?.plugins ?? [])]
+      .map((p: any) => ({ ...p, mimeTypes: [...(p.mimeTypes ?? [])].sort() }))
+      .sort((a: any, b: any) => String(a.name).localeCompare(String(b.name))),
+  }),
   run() {
-    const list = Array.from((nav().plugins ?? []) as ArrayLike<any>).map((p: any) => ({
-      name: p.name,
-      filename: p.filename,
-      description: p.description,
-      mimeTypes: Array.from({ length: p.length }, (_, i) => p[i]?.type).filter(Boolean),
-    }));
+    let list: any[] = [];
+    try {
+      list = Array.from((nav().plugins ?? []) as ArrayLike<any>).map((p: any) => ({
+        name: p.name,
+        filename: p.filename,
+        description: p.description,
+        mimeTypes: Array.from({ length: p.length }, (_, i) => p[i]?.type).filter(Boolean),
+      }));
+    } catch {
+      /* exotic plugin objects */
+    }
     return {
       count: list.length,
       plugins: list,
@@ -89,10 +102,17 @@ export const browserSpecs: Collector = {
   stable: true,
   bits: 4,
   timeoutMs: 5000,
+  // Excluded: WebAuthn availability (hardware can be set up or removed, and the probes time out to null),
+  // negotiated HTTP version (h2 -> h3 after Alt-Svc), permission state, network state, PWA display mode.
+  fingerprint: (v) => ({
+    ...v,
+    webauthn: omit(v?.webauthn, ['platformAuthenticator', 'conditionalMediation']),
+    context: omit(v?.context, ['httpProtocol', 'notificationPermission', 'online', 'standalonePwa']),
+  }),
   async run() {
     const w = window as any;
     const n = nav();
-    const nt = performance.getEntriesByType?.('navigation')?.[0] as any;
+    const nt = attempt(() => performance.getEntriesByType?.('navigation')?.[0] as any, undefined);
 
     const wasm = typeof WebAssembly === 'object'
       ? Object.fromEntries(Object.entries(WASM).map(([k, bytes]) => {
@@ -108,7 +128,7 @@ export const browserSpecs: Collector = {
       cookies: { enabled: n.cookieEnabled ?? null, writable: cookieWritable() },
       javascript: { enabled: true, userAgentDataAvailable: !!n.userAgentData },
       paymentRequest: !!w.PaymentRequest,
-      webauthn: await webauthn(),
+      webauthn: await webauthn().catch(() => ({ supported: false })),
       webAssembly: wasm && { supported: true, ...wasm, sharedMemory: typeof SharedArrayBuffer === 'function' },
       jsFeatures: {
         optionalChaining: syntax('return a?.b'),
@@ -131,16 +151,16 @@ export const browserSpecs: Collector = {
         characterSet: document.characterSet,
         compatMode: document.compatMode,
         contentType: document.contentType,
-        fullscreenEnabled: document.fullscreenEnabled,
-        pictureInPictureEnabled: (document as any).pictureInPictureEnabled ?? null,
+        fullscreenEnabled: attempt(() => document.fullscreenEnabled, null),
+        pictureInPictureEnabled: attempt(() => (document as any).pictureInPictureEnabled ?? null, null),
       },
       context: {
         secureContext: w.isSecureContext ?? null,
         crossOriginIsolated: w.crossOriginIsolated ?? null,
-        inIframe: window.top !== window.self,
+        inIframe: attempt(() => window.top !== window.self, true),
         standalonePwa: mq('(display-mode: standalone)'),
         httpProtocol: nt?.nextHopProtocol ?? null,
-        notificationPermission: typeof Notification !== 'undefined' ? Notification.permission : null,
+        notificationPermission: attempt(() => (typeof Notification !== 'undefined' ? Notification.permission : null), null),
         online: n.onLine ?? null,
       },
     };
